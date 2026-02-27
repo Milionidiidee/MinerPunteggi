@@ -1,0 +1,1 @@
+more d:\Tommaso\CGN\MinerPunteggi\classifiche_individuali_silver_2024.json | jq -r ".[] | @csv" > extracted.csv
