@@ -1,12 +1,13 @@
 import pdfplumber
 import pandas as pd
 import json
+import ndjson
 import re
 import os
 
 class GymParser:
     def __init__(self):
-        # Keyword per identificare gli attrezzi
+        # Keyword per identificare gli attrezzi dentro i pdf
         self.apparatus_keywords = [
             "CORPO LIBERO", "VOLTEGGIO", "MINITRAMPOLINO", "SBARRA", 
             "PARALLELE", "CAVALLO CON MANIGLIE", "ANELLI", "TRAVE", "CINGHIETTI"
@@ -14,13 +15,14 @@ class GymParser:
 
     def parse_score(self, score_str):
         """Pulisce e converte i punteggi (es. '11,500' -> 11.5)."""
-        if not score_str:
+        if not score_str: # if null is passed there is no score.
             return 0.0
         # Rimuove caratteri non numerici tranne la virgola e il punto
         clean_str = re.sub(r'[^\d,.]', '', score_str)
         try:
             return float(clean_str.replace(',', '.'))
-        except ValueError:
+        except ValueError as err:
+            print("Error while parsing scores: " + err)
             return 0.0
 
     def detect_file_type(self, text):
@@ -36,6 +38,8 @@ class GymParser:
         if "ALLIEVI 2" in text: return "A2"
         if "ALLIEVI 3" in text: return "A3"
         if "ALLIEVI 4" in text: return "A4"
+        if "ALLIEVI 5" in text: return "A5"
+        if "ALLIEVI 6" in text: return "A6"
         if "JUNIOR 1" in text: return "J1"
         if "JUNIOR 2" in text: return "J2"
         if "JUNIOR 3" in text: return "J3"
@@ -52,9 +56,9 @@ class GymParser:
         
         # --- Metadata Globali (Inizializzazione) ---
         competition_metadata = {
-            "competition_type": "INDIVIDUAL",
-            "level": None,      # LA, LB, LC...
-            "fase": "Regionale",
+            "competition_type": "INDIVIDUAL", # We are in the parse_individual function
+            "level": None,      # LA, LB, LC... (Le gare GOLD non hanno livello)
+            "fase": None,       # Regionale, Interregionale, Nazionale
             "prova": None,      # 1, 2, 3...
             "location": None,
             "date": None
@@ -65,10 +69,13 @@ class GymParser:
         header_lines = first_page_text.split('\n')[:10] # Guarda le prime 10 righe
         
         for line in header_lines:
-            # Livello (Cerca LA, LB, LC, LD, LE isolati)
+            # Ricerca livello (Cerca LA, LB, LC, LD, LE isolati)
+            # attenzione: i livelli sono solamente per le competizioni Silver
             level_match = re.search(r'\b(L[A-E])\b', line)
             if level_match and not competition_metadata["level"]:
                 competition_metadata["level"] = level_match.group(1)
+            if "ECCELLENZA" in line and not competition_metadata["level"]:
+                competition_metadata["level"] = "LE"
             
             # Prova (es. 4^ PROVA)
             prova_match = re.search(r'(\d+)\^?\s*PROVA', line)
@@ -76,20 +83,31 @@ class GymParser:
                 competition_metadata["prova"] = int(prova_match.group(1))
 
             # Luogo e Data (es. "Cassano D Adda, 1/1 Novembre 2025")
-            # Logica: Cerca una riga che contiene una data, assume che ciò che c'è prima della virgola è il luogo
+            # Cerca una riga che contiene una data, assume che ciò che c'è prima della virgola è il luogo
+            # Di solito nei file forniti luogo e data sono su una linea a parte così formattata
             if re.search(r'\d{4}', line) and "," in line:
                 parts = line.split(',', 1)
                 competition_metadata["location"] = parts[0].strip()
                 competition_metadata["date"] = parts[1].strip()
+
+            # Fase
+            if not competition_metadata["fase"]:
+                if "INTERREGIONALE" in line:
+                    competition_metadata["fase"] = "INTERREGIONALE"
+                elif "REGIONALE" in line:
+                    competition_metadata["fase"] = "REGIONALE"
+                elif "NAZIONALE" in line:
+                    competition_metadata["fase"] = "NAZIONALE"
 
         # --- Fase 2: Parsing Atleti ---
         current_category = None
         current_athlete = None
         
         for page in pdf.pages:
-            text = page.extract_text(x_tolerance=2, y_tolerance=3)
-            if not text: continue
-            
+            text = page.extract_text(x_tolerance=2, y_tolerance=3) # Extract text in pages
+            if not text: continue # Se la riga è vuota saltiamo
+            if "Prova n. " in text or "REG. del " in text: continue # Se la riga contiene prova n. vuol dire che è la fine della seconda prova regionale, non ci interessano questi dati. Uguale REG. del
+
             lines = text.split('\n')
             for line in lines:
                 line = line.strip()
@@ -99,59 +117,47 @@ class GymParser:
                     continue
 
                 # 1. Rileva Categoria (es. CLASSIFICA INDIVIDUALE ALLIEVI 1)
-                if "CLASSIFICA" in line and any(x in line for x in ["ALLIEVI", "JUNIOR", "SENIOR"]):
+                if any(x in line for x in ["ALLIEVI", "JUNIOR", "SENIOR"]):
+                    if any(x in line for x in ["CAMPIONATO", "PROVVISORIA"]): # salta se voglio mettere come categoria il titolo del campionato
+                        continue
                     # Pulisci la stringa per trovare la categoria
                     clean_cat = line.replace("CLASSIFICA INDIVIDUALE", "").strip()
                     clean_cat = re.sub(r'["\',]', '', clean_cat).strip()
                     current_category = self.get_category_code(clean_cat)
                     continue
 
-                # 2. Rileva Inizio Atleta (Rank + Nome)
+                # Rileva Inizio Atleta (Rank + Nome)
                 # Es: "1 CEPPI LORENZO"
-                athlete_match = re.match(r'^(\d+)\s+([A-Z\s\']+)$', line)
+                athlete_match = re.match(r'^([A-Z\s\']+)$', line)
                 is_apparatus_line = any(kw in line for kw in self.apparatus_keywords)
                 
-                if athlete_match and not is_apparatus_line:
+                if athlete_match and not is_apparatus_line and not any(x in line for x in ["CAMPIONATO", "PROVVISORIA"]): # se è una linea che inizia l'atleta
                     # Salva atleta precedente se esiste
                     if current_athlete:
                         results.append(current_athlete)
 
-                    rank = int(athlete_match.group(1))
-                    name = athlete_match.group(2).strip()
+                    rank = -1#int(athlete_match.group(1))
+                    name = athlete_match.group(1).strip()
                     
                     # Crea nuovo oggetto atleta con i metadati della gara
                     current_athlete = {
                         **competition_metadata, # Unpack metadati (level, location, etc.)
-                        "categorie": current_category,
+                        "categoria": current_category,
                         "rank": rank,
                         "athlete_name": name,
                         "societa": None,
                         "codice_societa": None,
                         "total_score": 0.0,
-                        "attrezzi": [] # Lista di dizionari
+                        "attrezzi": [] # Lista di attrezzi
                     }
                     continue
-
-                # 3. Rileva Società (Codice + Nome)
-                # Es: "2/87-GINNASTICA SAMPIETRINA"
-                # Regex: Cerca pattern n/n-testo
-                if current_athlete and current_athlete["societa"] is None:
-                    club_match = re.search(r'(\d+/\d+)\s*-\s*([A-Z0-9\s\.\-\&]+)', line)
-                    if club_match:
-                        current_athlete["codice_societa"] = club_match.group(1).strip()
-                        current_athlete["societa"] = club_match.group(2).strip()
-                        
-                        # Cerca il punteggio totale che spesso è sulla stessa riga della società
-                        score_match = re.search(r'(\d+,\d{3})$', line)
-                        if score_match:
-                            current_athlete["total_score"] = self.parse_score(score_match.group(1))
-                        continue
-                    
-                    # Fallback: A volte c'è solo il nome senza trattino o formattazione diversa
-                    # Se la riga contiene un punteggio totale isolato ma non il pattern codice, controlliamo
-                    elif "PUNTEGGIO" not in line and not is_apparatus_line:
-                        # Potrebbe essere una riga di società malformata o su riga separata
-                        pass
+                
+                # Cerca il punteggio totale
+                if current_athlete and not is_apparatus_line:
+                    score_match = re.search(r'(\d+)\s+(\d+,\d{3})$', line)
+                    if score_match:
+                        current_athlete["total_score"] = self.parse_score(score_match.group(2))
+                        current_athlete["rank"] = score_match.group(1)
 
                 # 4. Rileva Attrezzi e Punteggi Dettagliati
                 # Es: "CORPO LIBERO (1) 11,350 0,200 9,150 2,00"
@@ -189,8 +195,6 @@ class GymParser:
                                 if len(float_nums) >= 2:
                                     app_data["d"] = float_nums[1]
                                 if len(float_nums) >= 3:
-                                    # Euristica: E score è solitamente il numero più alto dopo il totale
-                                    # Ma nei file forniti la sequenza sembra fissa: D, E, B
                                     app_data["e"] = float_nums[2] 
                                 if len(float_nums) >= 4:
                                     app_data["b"] = float_nums[3]
@@ -205,6 +209,23 @@ class GymParser:
                                 current_athlete["attrezzi"].append(app_data)
                             break
 
+                # Rileva Società (Codice + Nome)
+                # Es: "2/87-GINNASTICA SAMPIETRINA"
+                # Regex: Cerca pattern n/n-testo
+                if current_athlete and current_athlete["societa"] is None:
+                    club_match = re.search(r'(\d+/\d+)\s*-\s*([A-Z0-9\s\.\-\&]+)', line)
+                    if club_match:
+                        current_athlete["codice_societa"] = club_match.group(1).strip()
+                        current_athlete["societa"] = club_match.group(2).strip()
+                        
+                    # Fallback: A volte c'è solo il nome senza trattino o formattazione diversa
+                    # Se la riga contiene un punteggio totale isolato ma non il pattern codice, controlliamo
+                    elif "PUNTEGGIO" not in line and not is_apparatus_line:
+                        # Potrebbe essere una riga di società malformata o su riga separata
+                        pass
+
+                
+
         # Aggiungi l'ultimo atleta processato
         if current_athlete:
             results.append(current_athlete)
@@ -212,7 +233,7 @@ class GymParser:
         return results
     
     def parse_team(self, pdf):
-        """Logica per estrarre dati da classifiche a squadre (Serie D)."""
+        """NON COMPLETATA Logica per estrarre dati da classifiche a squadre (Serie D)."""
         results = []
         current_team = None
         
@@ -318,6 +339,10 @@ class GymParser:
 # Lista dei file caricati
 files = os.listdir("raw_data/")
 
+#with pdfplumber.open("raw_data/0.pdf") as pdf:
+#    print(pdf.pages[0].extract_text())
+#quit()
+
 parser = GymParser()
 all_results = []
 
@@ -329,8 +354,9 @@ for f in files:
         print(f"File {f} non trovato, salto.")
 
 # Salvataggio Output
-output_file = 'classifiche_individuali_silver_2024.json'
+output_file = 'classifiche_individuali.json'
 with open(output_file, 'w', encoding='utf-8') as f:
-    json.dump(all_results, f, ensure_ascii=False, indent=4)
+    # json.dump(all_results, f, ensure_ascii=False, indent=4)
+    ndjson.dump(all_results, f)
 
 print(f"\nElaborazione completata. Dati salvati in {output_file}")

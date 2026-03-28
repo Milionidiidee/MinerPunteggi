@@ -3,7 +3,7 @@ CREATE TABLE staging_json (
 );
 
 COPY staging_json 
-FROM 'D:/Tommaso/CGN/MinerPunteggi/NDJSON_classifiche_individuali_silver_2024.json' 
+FROM 'D:/Tommaso/CGN/MinerPunteggi/classifiche_individuali_2024.json' 
 WITH (FORMAT csv, QUOTE e'\x01', DELIMITER e'\x02');
 
 -- STEP 1: Prepare the data and grab the next IDs in advance
@@ -41,7 +41,7 @@ insert_parents AS (
         (data->>'prova')::int,
 		data->>'location',
         data->>'date',
-		data->>'categorie',
+		data->>'categoria',
 		(data->>'rank')::int,
 		data->>'athlete_name',
 		data->>'societa',
